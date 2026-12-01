@@ -356,5 +356,19 @@ console.log('\n▸ ソースの健全性');
   ok(dirty.length === 0, 'ソースに生の制御文字が混ざっていない（gitがバイナリ扱いしない）', dirty.join(','));
 }
 
+console.log('\n▸ セキュリティ: uid からカードの種類を推測できない');
+{
+  const C = require('../public/game-core.js');
+  const g = C.createGame([{ id:'P1', name:'A' }, { id:'P2', name:'B' }]);
+  const all = [...g.deck, ...g.players.flatMap(p => p.hand)];
+  ok(new Set(all.map(c => c.uid)).size === all.length, 'uid は一意');
+  ok(all.every(c => /^[0-9a-z]{12}$/.test(c.uid)), 'uid は連番を含まないランダム文字列');
+  const tgt = g.players[1];
+  g.players[0].hand = [C.mkCard('trainee'), C.mkCard('scout')];
+  g.phase = 'action';
+  const r = C.processPlay(g, 'P1', g.players[0].hand[0].uid, 'P2', '__proto__');
+  ok(r.error === 'invalid_guess', 'プロトタイプ名（__proto__ 等）の宣言は拒否される');
+}
+
 console.log(`\n${'═'.repeat(52)}\n  合計: ${pass} passed, ${fail} failed\n${'═'.repeat(52)}`);
 process.exit(fail ? 1 : 0);

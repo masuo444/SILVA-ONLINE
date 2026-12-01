@@ -3177,9 +3177,9 @@ const FX = (function(){
 <!-- ルールエンジン（サーバーと共有）・多言語辞書・ブラウザ内AI対戦
      ⚠ これらを変更したらリリース時に ?v= を上げること。
         上げないと、古いキャッシュを持つ端末が古いルールで動いてしまう -->
-<script src="/game-core.js?v=16"></script>
-<script src="/i18n.js?v=16"></script>
-<script src="/local-game.js?v=16"></script>
+<script src="/game-core.js?v=17"></script>
+<script src="/i18n.js?v=17"></script>
+<script src="/local-game.js?v=17"></script>
 
 <script>
 /* ═══════════════════════════════════
@@ -3274,7 +3274,9 @@ function clearSession(){ try{sessionStorage.removeItem('silva_session');}catch{}
    同一ホストで動かす場合は設定不要 —
    分離するときは index.html の <meta name="silva-ws"> か ?ws= で指定する */
 function wsEndpoint(){
-  const q=new URLSearchParams(location.search).get('ws');
+  /* ?ws= は開発用。本番で効くと、細工したリンク1つで利用者を偽サーバーに繋がせられる */
+  const dev=/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+  const q=dev?new URLSearchParams(location.search).get('ws'):null;
   const meta=document.querySelector('meta[name="silva-ws"]')?.content?.trim();
   const custom=q||(meta&&!meta.startsWith('__')?meta:'');
   if(custom) return custom.replace(/^http/,'ws');
@@ -3768,8 +3770,8 @@ function renderRooms(rooms){
   if(!rooms.length){el.innerHTML='<p style="font-family:var(--f-serif);font-size:.73rem;color:var(--frond4);text-align:center;padding:1.2rem">進行中の対局がありません</p>';return;}
   el.innerHTML=rooms.map(r=>`
     <div class="spec-item">
-      <div><div class="spec-vs">${r.players.join(' vs ')}</div><div class="spec-meta">T${r.turn} · 観戦 ${r.spectators}人</div></div>
-      <button class="btn" style="font-size:.7rem;padding:.36rem .72rem" onclick="doSpectate('${r.id}')">観戦</button>
+      <div><div class="spec-vs">${esc((r.players||[]).map(n=>dn(String(n))).join(' vs '))}</div><div class="spec-meta">T${Number(r.turn)||0} · 観戦 ${Number(r.spectators)||0}人</div></div>
+      <button class="btn" style="font-size:.7rem;padding:.36rem .72rem" onclick="doSpectate('${/^[A-Z0-9]{5}$/.test(r.id)?r.id:''}')">観戦</button>
     </div>`).join('');
 }
 function doSpectate(roomId){ensureWS(()=>send({type:'spectate',roomId,name:document.getElementById('specName').value.trim()||'観戦者'}));}

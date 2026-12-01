@@ -151,6 +151,56 @@ function client() {
     a.close();
   }
 
+  // ══════════════════════════════════════════
+  console.log('\n▸ セキュリティ: 観戦者が他人の対局を壊せない');
+  {
+    const a = client(), b = client(); await a.ready; await b.ready;
+    a.send2({ type:'join_queue', name:'A' }); await sleep(120);
+    b.send2({ type:'join_queue', name:'B' });
+    const m = await a.waitFor('matched'); await a.waitFor('game_started'); await b.waitFor('game_started');
+    const s = client(); await s.ready;
+    s.send2({ type:'spectate', roomId: m.roomId, name:'S' });
+    await s.waitFor('spectating');
+    a.inbox.length = 0;
+    s.send2({ type:'rematch' }); a.send2({ type:'rematch' });
+    ok(!(await a.waitFor('game_started', 800)), '対局中は観戦者＋1人の再戦票でリセットされない');
+    s.send2({ type:'start_vs_ai', name:'S', difficulty:'easy' });
+    await s.waitFor('game_started');
+    const pr = client(); await pr.ready;
+    pr.send2({ type:'get_public_rooms' });
+    const list = await pr.waitFor('public_rooms');
+    ok(list?.rooms.some(r => r.id === m.roomId), '観戦者の start_vs_ai で元の対局が消えない');
+    a.close(); b.close(); s.close(); pr.close();
+  }
+
+  console.log('\n▸ セキュリティ: 非公開ルームは観戦できない／token無しで再接続できない');
+  {
+    const a = client(); await a.ready;
+    const c = await a.waitFor('connected');
+    a.send2({ type:'create_room', name:'H' });
+    const rc = await a.waitFor('room_created');
+    a.send2({ type:'add_ai', difficulty:'easy' }); await a.waitFor('room_update');
+    a.send2({ type:'start_game' }); await a.waitFor('game_started');
+    const s = client(); await s.ready;
+    s.send2({ type:'spectate', roomId: rc.roomId, name:'S' });
+    const e = await s.waitFor('error', 1200);
+    ok(e?.code === 'no_spectate', '非公開ルームの観戦は拒否される');
+    s.send2({ type:'rejoin', playerId: c.playerId, roomId: rc.roomId });
+    ok(!!(await s.waitFor('rejoin_failed', 1200)), 'token 無しの rejoin は失敗する');
+    a.close(); s.close();
+  }
+
+  console.log('\n▸ セキュリティ: 巨大メッセージで落ちない');
+  {
+    const a = client(); await a.ready;
+    const closed = new Promise(r => a.on('close', r));
+    a.send('x'.repeat(100000));
+    ok(await Promise.race([closed.then(() => true), sleep(1500).then(() => false)]), '4KB超のメッセージは接続ごと切られる');
+    const b = client(); await b.ready;
+    ok(!!(await b.waitFor('connected')), 'サーバーは生きている');
+    b.close();
+  }
+
   await sleep(300);
   console.log(`\n${'═'.repeat(46)}\n  合計: ${pass} passed, ${fail} failed\n${'═'.repeat(46)}`);
   srv.kill();
