@@ -10,6 +10,12 @@ function code() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   return [...crypto.getRandomValues(new Uint8Array(5))].map(n => chars[n % 32]).join('');
 }
+const clientIp = request => request.headers.get('CF-Connecting-IP') || '';
+/* 1つのIPが同じDOのソケット枠を占有できる上限（全員分を埋めて他人を締め出させない） */
+function perIpFull(sockets, ip, max) {
+  if (!ip) return false;
+  return sockets.filter(ws => ws.deserializeAttachment()?.ip === ip).length >= max;
+}
 function send(ws, value) { try { ws.send(JSON.stringify(value)); } catch {} }
 function parse(ws, raw) {
   if (typeof raw !== 'string' || raw.length > 4096) return null;
@@ -113,12 +119,21 @@ export class GameRoom extends DurableObject {
   }
   async fetch(request) {
     if (!this.room) return new Response('Room not found', { status: 404 });
-    if (this.sockets().length >= 24) return new Response('Room full', { status: 429 });
+    const ip = clientIp(request);
+    if (perIpFull(this.sockets(), ip, 8)) return new Response('Too many connections', { status: 429 });
+    if (this.sockets().length >= 24) {
+      /* 満員なら、席を持たない接続（未参加・観戦）の最古を追い出す。
+         観戦や空接続で枠を埋めて、対局者の再接続を締め出す攻撃を防ぐ */
+      const spare = this.sockets().filter(s => { const a = s.deserializeAttachment(); return !a?.joined || a.spectator; })
+        .sort((x, y) => (x.deserializeAttachment()?.created || 0) - (y.deserializeAttachment()?.created || 0))[0];
+      if (!spare) return new Response('Room full', { status: 429 });
+      try { spare.close(1013, 'Room busy'); } catch {}
+    }
     const pair = new WebSocketPair();
     const ws = pair[1];
     this.ctx.acceptWebSocket(ws);
     const pid = token(), secret = token();
-    ws.serializeAttachment({ pid, token: secret, joined: false, spectator: false, window: Date.now(), count: 0 });
+    ws.serializeAttachment({ pid, token: secret, joined: false, spectator: false, window: Date.now(), count: 0, ip, created: Date.now() });
     send(ws, { type: 'connected', playerId: pid, token: secret });
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
@@ -270,10 +285,12 @@ function privateEvents(pid, r) {
 export class Lobby extends DurableObject {
   async fetch(request) {
     if (this.ctx.getWebSockets().length >= 1000) return new Response('Busy', { status: 503 });
+    const ip = clientIp(request);
+    if (perIpFull(this.ctx.getWebSockets(), ip, 10)) return new Response('Too many connections', { status: 429 });
     const pair = new WebSocketPair(), ws = pair[1];
     this.ctx.acceptWebSocket(ws);
     const pid = token();
-    ws.serializeAttachment({ pid, window: Date.now(), count: 0, queued: false, created: Date.now() });
+    ws.serializeAttachment({ pid, window: Date.now(), count: 0, queued: false, created: Date.now(), ip });
     send(ws, { type: 'connected', playerId: pid, token: token() });
     await this.ctx.storage.setAlarm(Date.now() + 60_000);
     return new Response(null, { status: 101, webSocket: pair[0] });

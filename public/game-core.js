@@ -35,11 +35,28 @@ const CARDS = [
 const CARD_BY_ID = Object.fromEntries(CARDS.map(c => [c.id, c]));
 const NEEDS_TARGET = ['scout','warrior','kurando','spirit','sword_girl','trainee','boy'];
 
-let _uidSeq = 0;
-function uid() { return (++_uidSeq).toString(36) + '-' + Math.random().toString(36).slice(2, 8); }
+/* 乱数は暗号論的乱数を使う。Math.random は出力から内部状態を推定でき、
+   山札の並びを予測されうる（オンライン対戦ではサーバーがここで山札を切る） */
+const _crypto = (function () {
+  try { if (typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.getRandomValues) return globalThis.crypto; } catch (e) {}
+  try { if (typeof require === 'function') return require('crypto').webcrypto; } catch (e) {}
+  return null;
+})();
+function secureRandom() {
+  if (!_crypto) return Math.random();
+  const a = new Uint32Array(2); _crypto.getRandomValues(a);
+  return (a[0] * 2097152 + (a[1] >>> 11)) / 9007199254740992;   // [0,1) 53bit
+}
+/* uid は連番にしない。連番だとデッキ生成順＝カード種類が uid から逆算でき、
+   裏向きで渡す手札（戦士の効果など）の中身が分かってしまう */
+function uid() {
+  let s = '';
+  for (let i = 0; i < 12; i++) s += Math.floor(secureRandom() * 36).toString(36);
+  return s;
+}
 function mkCard(id) { return { ...CARD_BY_ID[id], uid: uid() }; }
 
-function shuffle(arr, rng = Math.random) {
+function shuffle(arr, rng = secureRandom) {
   const a = [...arr];
   for (let i = a.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
@@ -73,7 +90,7 @@ function addLog(game, k, args) {
 // Game init
 // ============================================================
 function createGame(players, opts = {}) {
-  const rng = opts.rng || Math.random;
+  const rng = opts.rng || secureRandom;
   const game = {
     players: players.map(p => ({
       id: p.id, name: p.name, isAI: !!p.isAI, difficulty: p.difficulty || 'normal',
@@ -238,7 +255,7 @@ function processPlay(game, playerId, cardUid, targetId, guess) {
   /* 対象・宣言が足りなければ差し戻す。まだ場には出さない */
   if (NEEDS_TARGET.indexOf(card.id) !== -1 && !noEffect && (!targetId || (card.id === 'trainee' && !guess)))
     return { needTarget: true, cardUid, effect: card.id === 'boy' ? 'boy_sword' : card.id, requiresGuess: card.id === 'trainee' };
-  if (card.id === 'trainee' && !CARD_BY_ID[guess]) return { error: 'invalid_guess' };
+  if (card.id === 'trainee' && (typeof guess !== 'string' || !Object.prototype.hasOwnProperty.call(CARD_BY_ID, guess))) return { error: 'invalid_guess' };
 
   player.hand.splice(cardIndex, 1); player.discard.push(card); game.field.push(card.id);
   addLog(game, 'play', { name: player.name, card: card.id });
