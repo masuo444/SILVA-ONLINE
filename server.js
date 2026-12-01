@@ -14,6 +14,7 @@ const { createServer } = require('http');
 const { v4: uuidv4 } = require('uuid');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 
 const CORE = require('./public/game-core.js');
 const {
@@ -23,7 +24,18 @@ const {
 } = CORE;
 
 const app = express();
+app.disable('x-powered-by');
 const server = createServer(app);
+
+/* 基本のセキュリティヘッダー。CSPはインラインスクリプトが多いので frame-ancestors のみ */
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.set('X-Frame-Options', 'DENY');
+  res.set('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
+  res.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
 
 /* ALLOWED_ORIGINS を設定すると、そのオリジンからのWS接続だけを受け付ける。
    静的配信を別ドメインに分けたとき、勝手に他サイトから使われるのを防ぐ。
@@ -32,6 +44,8 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',').map(s => s.trim()).filter(Boolean);
 const wss = new WebSocketServer({
   server,
+  /* 既定は100MB。受信前にバッファされるので、ここで切らないとメモリを食い潰せる */
+  maxPayload: 4096,
   verifyClient: ALLOWED_ORIGINS.length
     ? info => !info.origin || ALLOWED_ORIGINS.includes(info.origin)
     : undefined,
@@ -41,21 +55,30 @@ const wss = new WebSocketServer({
    配信時に実際のホスト名を差し込む（__ORIGIN__ プレースホルダ） */
 const PAGES = ['index.html', 'rules.html'];
 const pageCache = new Map();
+/* Host / X-Forwarded-Proto は利用者が自由に送れるので、形を検査してから使う */
+function originOf(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host  = req.headers.host;
+  if (!['http', 'https'].includes(proto)) return null;
+  if (!host || host.length > 253 || !/^[A-Za-z0-9.\-]+(:\d{1,5})?$/.test(host)) return null;
+  return `${proto}://${host}`;
+}
+const PAGE_CACHE_MAX = 32;   // 任意のHostを送られてもキャッシュが無限に増えないように
 function servePage(file) {
   return (req, res, next) => {
-    const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0];
-    const host  = req.headers.host;
-    if (!host || !/^[A-Za-z0-9.\-:]+$/.test(host)) return next();
+    const origin = originOf(req);
+    if (!origin) return next();
     const full = path.join(__dirname, 'public', file);
     /* ファイルが更新されたらキャッシュを捨てる（編集が反映されないのを防ぐ） */
     let mtime;
     try { mtime = fs.statSync(full).mtimeMs; } catch { return next(); }
-    const key = `${file}|${proto}://${host}`;
+    const key = `${file}|${origin}`;
     const hit = pageCache.get(key);
     let html = hit && hit.mtime === mtime ? hit.html : null;
     if (!html) {
       try { html = fs.readFileSync(full, 'utf8'); } catch { return next(); }
-      html = html.split('__ORIGIN__').join(`${proto}://${host}`);
+      html = html.split('__ORIGIN__').join(origin);
+      if (!hit && pageCache.size >= PAGE_CACHE_MAX) pageCache.delete(pageCache.keys().next().value);
       pageCache.set(key, { html, mtime });
     }
     res.set('Content-Type', 'text/html; charset=utf-8');
@@ -80,12 +103,13 @@ app.use(express.static(path.join(__dirname, 'public'), {
    ALLOWED_ORIGINS 未設定なら誰でも叩ける単なる ping なので緩めてよい */
 /* 検索エンジン向け。ホスト名は配信時に解決する */
 app.get('/robots.txt', (req, res) => {
-  const proto=(req.headers['x-forwarded-proto']||req.protocol||'https').split(',')[0];
-  res.type('text/plain').send(`User-agent: *\nAllow: /\nSitemap: ${proto}://${req.headers.host}/sitemap.xml\n`);
+  const o = originOf(req);
+  if (!o) return res.status(400).end();
+  res.type('text/plain').send(`User-agent: *\nAllow: /\nSitemap: ${o}/sitemap.xml\n`);
 });
 app.get('/sitemap.xml', (req, res) => {
-  const proto=(req.headers['x-forwarded-proto']||req.protocol||'https').split(',')[0];
-  const o=`${proto}://${req.headers.host}`;
+  const o = originOf(req);
+  if (!o) return res.status(400).end();
   res.type('application/xml').send(
 `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
@@ -160,9 +184,12 @@ function flush(roomId) {
   broadcastStateUpdate(roomId);
 }
 
+const MAX_ROOMS = Number(process.env.MAX_ROOMS) || 3000;
+function roomCount() { return Object.keys(rooms).length; }
 function createRoom(opts = {}) {
   let id;
-  do { id = Math.random().toString(36).substring(2, 7).toUpperCase(); } while (rooms[id]);
+  /* ルームコードは合言葉なので予測できない乱数で作る */
+  do { id = Array.from(crypto.randomBytes(5), b => '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'[b % 36]).join(''); } while (rooms[id]);
   rooms[id] = { id, players: [], spectators: [], state: 'waiting', game: null,
                 isPublic: !!opts.isPublic, timers: new Map(), createdAt: Date.now(), touchedAt: Date.now() };
   return id;
@@ -189,6 +216,7 @@ function destroyRoom(roomId) {
   [...room.players, ...(room.spectators || [])].forEach(p => {
     const ws = playerMap.get(p.id);
     if (ws && clientInfo.get(ws)?.roomId === roomId) clientInfo.set(ws, { ...clientInfo.get(ws), roomId: null });
+    if (!ws) sessionTokens.delete(p.id);   // 戻る席がもう無い
   });
   delete rooms[roomId];
 }
@@ -297,6 +325,7 @@ function tryMatch() {
 
   while (matchQueue.length >= 2) {
     const [a, b] = matchQueue.splice(0, 2);
+    leaveRoom(a.ws); leaveRoom(b.ws);   // 待機中ルームの席を残したままにしない
     const roomId = createRoom({ isPublic: true });
     const room = rooms[roomId];
     room.players.push({ id: a.pid, name: a.name, isAI: false });
@@ -345,6 +374,10 @@ function handleDisconnect(ws) {
   if (!info) return;
   const { playerId, roomId } = info;
   if (playerMap.get(playerId) === ws) playerMap.delete(playerId);
+  /* 再接続トークンは「対局中の席」がある間だけ必要。それ以外は捨てる（無限に溜まるのを防ぐ） */
+  const r0 = roomId && rooms[roomId];
+  const seated = r0 && !info.spectator && r0.state !== 'waiting' && r0.players.some(p => p.id === playerId);
+  if (!seated && !playerMap.has(playerId)) sessionTokens.delete(playerId);
 
   const qi = matchQueue.findIndex(q => q.pid === playerId);
   if (qi !== -1) matchQueue.splice(qi, 1);
@@ -368,6 +401,34 @@ function handleDisconnect(ws) {
   }
   broadcastToRoom(roomId, { type:'opponent_disconnected', playerId, playerName: player.name, graceMs: DISCONNECT_GRACE });
   scheduleForfeit(roomId, playerId);
+}
+
+/* 同じ接続のまま別のルームへ移るとき、元の席を片付ける。
+   これをしないと元の対局に「接続中なのに動かない席」が残り、相手が永久に待たされる */
+function leaveRoom(ws) {
+  const info = clientInfo.get(ws);
+  if (!info?.roomId) return;
+  const roomId = info.roomId, room = rooms[roomId], pid = info.playerId;
+  clientInfo.set(ws, { playerId: pid, roomId: null });
+  if (!room) return;
+  if (info.spectator) {
+    room.spectators = (room.spectators || []).filter(s => s.id !== pid);
+    return;
+  }
+  if (room.state === 'waiting') {
+    room.players = room.players.filter(p => p.id !== pid);
+    if (!room.players.some(p => !p.isAI)) { destroyRoom(roomId); return; }
+    broadcastToRoom(roomId, { type:'room_update', players: room.players });
+    return;
+  }
+  const game = room.game;
+  if (game && game.phase !== 'ended' && game.players.some(p => p.id === pid && p.alive)) {
+    forfeit(game, pid);
+    flush(roomId);
+    if (game.phase !== 'ended' && cp(game)?.isAI) scheduleAI(roomId);
+  }
+  if (!room.players.some(p => !p.isAI && p.id !== pid && playerMap.has(p.id))
+      && !(room.spectators || []).some(s => playerMap.has(s.id))) destroyRoom(roomId);
 }
 
 // ============================================================
@@ -404,7 +465,11 @@ wss.on('connection', ws => {
       const oldPid = msg.playerId, roomId = sanitizeRoomId(msg.roomId);
       const room = roomId && rooms[roomId];
       const seat = room?.players.find(p => p.id === oldPid && !p.isAI);
-      if (!oldPid || !seat || sessionTokens.get(oldPid) !== msg.token) { sendWs(ws, { type:'rejoin_failed' }); return; }
+      const expected = typeof oldPid === 'string' ? sessionTokens.get(oldPid) : undefined;
+      if (!seat || typeof expected !== 'string' || typeof msg.token !== 'string'
+          || expected.length !== msg.token.length
+          || !crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(msg.token))) { sendWs(ws, { type:'rejoin_failed' }); return; }
+      if (clientInfo.get(ws)?.roomId && clientInfo.get(ws).roomId !== roomId) leaveRoom(ws);
       const stale = playerMap.get(oldPid);
       if (stale && stale !== ws) { clientInfo.delete(stale); try { stale.close(); } catch {} }
       playerMap.delete(pid); sessionTokens.delete(pid);
@@ -430,7 +495,9 @@ wss.on('connection', ws => {
     switch (type) {
 
       case 'create_room': {
-        if (info?.roomId) return;                       // 連打で無人ルームを量産させない
+        /* 元のルームは片付けてから作る（連打しても無人ルームが溜まらない） */
+        if (info?.roomId && rooms[info.roomId]) leaveRoom(ws);
+        if (roomCount() >= MAX_ROOMS) return fail('server_busy');
         const roomId = createRoom();
         rooms[roomId].players.push({ id: pid, name: sanitizeName(msg.name), isAI: false });
         clientInfo.set(ws, { playerId: pid, roomId });
@@ -446,6 +513,7 @@ wss.on('connection', ws => {
         if (target.state !== 'waiting') return fail('already_started');
         if (target.players.length >= 4) return fail('room_full');
         if (target.players.some(p => p.id === pid)) return;
+        if (info?.roomId) leaveRoom(ws);
         target.players.push({ id: pid, name: sanitizeName(msg.name, `Player${target.players.length + 1}`), isAI: false });
         clientInfo.set(ws, { playerId: pid, roomId });
         sendWs(ws, { type:'room_joined', roomId });
@@ -482,7 +550,10 @@ wss.on('connection', ws => {
       }
 
       case 'rematch': {
-        if (!room) return;
+        /* 再戦できるのは着席している人間だけ、かつ終局後のみ。
+           観戦者の票や対局中の再戦要求で他人の対局をリセットさせない */
+        if (!room || info.spectator || !game || game.phase !== 'ended') return;
+        if (!room.players.some(p => p.id === pid && !p.isAI)) return;
         const humans = room.players.filter(p => !p.isAI);
         room.rematchVotes ||= new Set();
         if (humans.length > 1) {
@@ -502,7 +573,9 @@ wss.on('connection', ws => {
       /* AI戦は通常ブラウザ内で完結するが、古いキャッシュのクライアントが
          これを送ってくる可能性があるので受け口を残しておく（移行用） */
       case 'start_vs_ai': {
-        if (info?.roomId && rooms[info.roomId]) destroyRoom(info.roomId);
+        /* 以前は元のルームを丸ごと消していた＝観戦者や対局者が他人の対局を消せた */
+        if (info?.roomId) leaveRoom(ws);
+        if (roomCount() >= MAX_ROOMS) return fail('server_busy');
         const roomId = createRoom();
         const r = rooms[roomId];
         r.players.push({ id: pid, name: sanitizeName(msg.name), isAI: false });
@@ -539,9 +612,13 @@ wss.on('connection', ws => {
       case 'spectate': {
         const roomId = sanitizeRoomId(msg.roomId);
         const target = roomId && rooms[roomId];
-        if (!target || target.state !== 'playing') return fail('no_spectate');
+        /* 観戦できるのは公開マッチだけ（UIも公開ルーム一覧からしか観戦させない） */
+        if (!target || target.state !== 'playing' || !target.isPublic) return fail('no_spectate');
         target.spectators ||= [];
         if (target.spectators.some(s => s.id === pid)) return;
+        if (target.players.some(p => p.id === pid)) return;
+        if (target.spectators.length >= 50) return fail('no_spectate');
+        if (info?.roomId) leaveRoom(ws);
         target.spectators.push({ id: pid, name: sanitizeName(msg.name, 'Spectator') });
         clientInfo.set(ws, { playerId: pid, roomId, spectator: true });
         sendWs(ws, { type:'spectating', state: stateForSpectator(target.game) });
